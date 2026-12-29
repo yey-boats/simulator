@@ -314,7 +314,7 @@ async def pipeline(settings: Settings, route, start_pos, report_status) -> None:
             assert writer.token is not None
             cmd_src = SignalKCommandSource(
                 settings.signalk_host, settings.signalk_port, writer.token,
-                EngineCommandSink(engine), lambda: (0.0, 0.0))
+                EngineCommandSink(engine), lambda: (0.0, 0.0), login=writer.login)
             tasks += [writer.flush_loop(),
                       writer.metadata_loop(extra_load_names=META_LOADS, interval=2.0),
                       cmd_src.run()]

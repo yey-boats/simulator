@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.1.0 — unreleased
+- Fix: when the SignalK token expires (HTTP 401), the simulator logs in again
+  instead of retrying forever with the old token.
 - Demo-boat equipment (`engine/signalk_writer.py`): six more fictional Rusty
   Boats devices, each with `/meta` source + description and live values so they
   show up in the navigator's `list_instruments`:
