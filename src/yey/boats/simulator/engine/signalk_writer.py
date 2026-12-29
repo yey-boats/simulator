@@ -8,6 +8,7 @@ import math
 from datetime import datetime, UTC
 from typing import Any
 import websockets  # type: ignore[import]
+from yey.boats.simulator.engine.command_listener import is_unauthorized  # type: ignore[import]
 from yey.boats.simulator.engine.navigator import NavState, engine_rpm, engine_fuel_L_h  # type: ignore[import]
 from yey.boats.simulator.engine.route import haversine_nm, great_circle_bearing  # type: ignore[import]
 from yey.boats.simulator.engine.electrical import ElecState  # type: ignore[import]
@@ -1197,9 +1198,12 @@ class SignalKWriter:
         # non-strict start for SIM-3, tighten once the rest of the codebase is typed.
         self._ws: Any = None
         self._token: str | None = None
+        self._credentials: tuple[str, str] | None = None
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=60)  # ~60s buffer
 
-    async def connect(self, username: str, password: str) -> None:
+    async def login(self) -> str:
+        """Fetch a fresh token with the credentials given to connect(). SignalK
+        tokens expire (1 day by default), so this runs again on a 401."""
         import httpx  # type: ignore[import]
 
         # SIM-2: was a blocking urllib.request.urlopen() call inside this
@@ -1207,6 +1211,8 @@ class SignalKWriter:
         # keeps this non-blocking, matching the rest of the codebase (e.g.
         # geogrid.py uses asyncio.to_thread, get_self_position() below uses
         # httpx.AsyncClient directly).
+        assert self._credentials is not None, "connect() must be called first"
+        username, password = self._credentials
         async with httpx.AsyncClient() as client:
             r = await client.post(
                 f"http://{self._host}:{self._port}/signalk/v1/auth/login",
@@ -1214,7 +1220,13 @@ class SignalKWriter:
                 timeout=10,
             )
             r.raise_for_status()
-            self._token = r.json()["token"]
+            token: str = r.json()["token"]
+        self._token = token
+        return token
+
+    async def connect(self, username: str, password: str) -> None:
+        self._credentials = (username, password)
+        await self.login()
         uri = (f"ws://{self._host}:{self._port}/signalk/v1/stream"
                f"?subscribe=none&token={self._token}")
         self._ws = await websockets.connect(uri)
@@ -1299,7 +1311,8 @@ class SignalKWriter:
             await self._queue.put(json.dumps(delta))
 
     async def _reconnect_ws(self, label: str = "reconnected") -> None:
-        """Re-establish the WebSocket connection using the stored token."""
+        """Re-establish the WebSocket connection using the stored token, logging in
+        again if SignalK rejects it."""
         await self.close()
         while True:
             candidate = None
@@ -1323,7 +1336,26 @@ class SignalKWriter:
                 if candidate is not None:
                     await candidate.close()
                 print(f"[writer] WS connect failed: {exc!r}, retrying in 5s", flush=True)  # noqa: T201
+                if is_unauthorized(exc):
+                    try:
+                        await self.login()
+                        print("[writer] logged in again", flush=True)  # noqa: T201
+                    except Exception as login_exc:
+                        print(f"[writer] login failed: {login_exc!r}", flush=True)  # noqa: T201
                 await asyncio.sleep(5)
+
+    async def _put(self, url: str, body: dict) -> Any:
+        """Authenticated REST PUT; on 401 log in again and retry once."""
+        import httpx  # type: ignore[import]
+
+        async with httpx.AsyncClient() as client:
+            r = await client.put(
+                url, json=body, headers={"Authorization": f"JWT {self._token}"}, timeout=10)
+            if r.status_code == 401:
+                await self.login()
+                r = await client.put(
+                    url, json=body, headers={"Authorization": f"JWT {self._token}"}, timeout=10)
+        return r
 
     async def flush_loop(self) -> None:
         """Run forever — drain queue and send to SK WS, reconnecting on drop."""
@@ -1390,44 +1422,28 @@ class SignalKWriter:
     async def put_route_resource(self, route_uuid: str, geojson: dict) -> None:
         # Resources API is v2 in signalk-server 2.x; the v1 path falls through to
         # the generic data-PUT handler ("input is missing a value").
-        import httpx  # type: ignore[import]
-        async with httpx.AsyncClient() as client:
-            r = await client.put(
-                f"http://{self._host}:{self._port}/signalk/v2/api/resources/routes/{route_uuid}",
-                json=geojson,
-                headers={"Authorization": f"JWT {self._token}"},
-                timeout=10,
-            )
-            if r.status_code >= 300:
-                print(f"[writer] put_route_resource {r.status_code}: {r.text[:200]}", flush=True)  # noqa: T201
+        r = await self._put(
+            f"http://{self._host}:{self._port}/signalk/v2/api/resources/routes/{route_uuid}",
+            geojson)
+        if r.status_code >= 300:
+            print(f"[writer] put_route_resource {r.status_code}: {r.text[:200]}", flush=True)  # noqa: T201
 
     async def put_active_route(self, route_uuid: str,
                                 waypoint_index: int) -> None:
         """Activate a route via the v2 Course API. The Course API + the enabled
         @signalk/course-provider plugin then compute navigation.course.* incl.
         calcValues.crossTrackError from vessel position vs the active leg."""
-        import httpx  # type: ignore[import]
-        async with httpx.AsyncClient() as client:
-            await client.put(
-                f"http://{self._host}:{self._port}"
-                f"/signalk/v2/api/vessels/self/navigation/course/activeRoute",
-                json={"href": f"/resources/routes/{route_uuid}",
-                      "pointIndex": waypoint_index},
-                headers={"Authorization": f"JWT {self._token}"},
-                timeout=10,
-            )
+        await self._put(
+            f"http://{self._host}:{self._port}"
+            f"/signalk/v2/api/vessels/self/navigation/course/activeRoute",
+            {"href": f"/resources/routes/{route_uuid}", "pointIndex": waypoint_index})
 
     async def advance_active_point(self, steps: int = 1) -> None:
         """Advance the active route's current leg by `steps` (v2 Course API)."""
-        import httpx  # type: ignore[import]
-        async with httpx.AsyncClient() as client:
-            await client.put(
-                f"http://{self._host}:{self._port}"
-                f"/signalk/v2/api/vessels/self/navigation/course/activeRoute/nextPoint",
-                json={"value": steps},
-                headers={"Authorization": f"JWT {self._token}"},
-                timeout=10,
-            )
+        await self._put(
+            f"http://{self._host}:{self._port}"
+            f"/signalk/v2/api/vessels/self/navigation/course/activeRoute/nextPoint",
+            {"value": steps})
 
     async def close(self) -> None:
         ws, self._ws = self._ws, None
